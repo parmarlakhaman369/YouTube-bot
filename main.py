@@ -1,5 +1,5 @@
 import os, json, re, random, asyncio, pathlib, textwrap
-import anthropic, edge_tts
+import requests, edge_tts
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from moviepy.editor import (AudioFileClip, ImageClip,
@@ -9,12 +9,12 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 W, H = 1080, 1920
-MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 VOICE = os.getenv("TTS_VOICE", "hi-IN-SwaraNeural")
 FONT = os.getenv("FONT_PATH", "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf")
 PRIVACY = os.getenv("PRIVACY", "public")
 HISTORY = pathlib.Path("history.json")
 WORK = pathlib.Path("work"); WORK.mkdir(exist_ok=True)
+GEM = "https://generativelanguage.googleapis.com/v1beta/models"
 
 PALETTES = [
     ((20, 20, 60), (120, 40, 160)),
@@ -25,7 +25,20 @@ PALETTES = [
 ]
 
 
+def gemini_models(key):
+    r = requests.get(GEM, headers={"x-goog-api-key": key}, params={"pageSize": 100}, timeout=30)
+    r.raise_for_status()
+    names = []
+    for m in r.json().get("models", []):
+        n = m["name"].split("/")[-1]
+        if ("flash" in n and "generateContent" in m.get("supportedGenerationMethods", [])
+                and not any(x in n for x in ("image", "tts", "live", "audio", "embedding", "robotics"))):
+            names.append(n)
+    return sorted(names, reverse=True)
+
+
 def generate_script(past_titles):
+    key = os.environ["GEMINI_API_KEY"]
     kind = random.choice(["ek hairan karne wala sach fact", "ek motivational kahani ya vichaar"])
     prompt = f"""Tum ek YouTube Shorts writer ho. Topic type: {kind}.
 Sirf JSON do, aur kuch nahi. Keys:
@@ -34,10 +47,21 @@ Sirf JSON do, aur kuch nahi. Keys:
 - description: Hindi, 2 lines
 - tags: 8 tags ki list
 In purane titles ko repeat mat karo: {past_titles}"""
-    msg = anthropic.Anthropic().messages.create(
-        model=MODEL, max_tokens=1500, messages=[{"role": "user", "content": prompt}])
-    text = msg.content[0].text
-    return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+    last_err = None
+    for model in gemini_models(key)[:6]:
+        r = requests.post(f"{GEM}/{model}:generateContent",
+                          headers={"x-goog-api-key": key},
+                          json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=120)
+        if r.status_code != 200:
+            last_err = f"{model}: {r.status_code} {r.text[:200]}"
+            continue
+        try:
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts)
+            return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+        except Exception as e:
+            last_err = f"{model}: {e}"
+    raise RuntimeError("Gemini se script nahi mili: " + str(last_err))
 
 
 def make_voice(text):
